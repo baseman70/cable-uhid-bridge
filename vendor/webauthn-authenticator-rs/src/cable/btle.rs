@@ -15,9 +15,13 @@
 #[cfg(doc)]
 use crate::stubs::*;
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use btleplug::{
-    api::{bleuuid::uuid_from_u16, Central, CentralEvent, Manager as _, ScanFilter},
+    api::{
+        bleuuid::uuid_from_u16, Central, CentralEvent, Manager as _, Peripheral as _, ScanFilter,
+    },
     platform::Manager,
 };
 
@@ -86,6 +90,33 @@ pub struct Scanner {
     manager: Manager,
 }
 
+async fn forward_cable_service_data(
+    tx: &mpsc::Sender<Vec<u8>>,
+    service_data: &mut HashMap<Uuid, Vec<u8>>,
+) -> bool {
+    if let Some(d) = service_data.remove(&FIDO_CABLE_SERVICE) {
+        debug!(
+            "caBLE BLE beacon received on FIDO UUID 0xfff9 ({} bytes)",
+            d.len()
+        );
+        if tx.send(d).await.is_err() {
+            return false;
+        }
+    }
+
+    if let Some(d) = service_data.remove(&GOOGLE_CABLE_SERVICE) {
+        debug!(
+            "caBLE BLE beacon received on Google UUID 0xfde2 ({} bytes)",
+            d.len()
+        );
+        if tx.send(d).await.is_err() {
+            return false;
+        }
+    }
+
+    true
+}
+
 impl Scanner {
     /// Creates a new instance of the Bluetooth Low Energy scanner.
     pub async fn new() -> Result<Self, WebauthnCError> {
@@ -122,46 +153,95 @@ impl Scanner {
 
         // https://github.com/deviceplug/btleplug/blob/master/examples/event_driven_discovery.rs
         let adapters = self.manager.adapters().await?;
-        let adapter = adapters
-            .into_iter()
-            .next()
-            .ok_or(WebauthnCError::NoBluetoothAdapter)?;
-        let mut events = adapter.events().await?;
+        if adapters.is_empty() {
+            return Err(WebauthnCError::NoBluetoothAdapter);
+        }
 
-        adapter.start_scan(Self::get_scan_filter()).await?;
+        let mut started_count = 0usize;
+        let mut last_err: Option<btleplug::Error> = None;
 
-        tokio::spawn(async move {
-            while let Some(event) = events.next().await {
-                if tx.is_closed() {
-                    break;
+        for adapter in adapters {
+            let adapter_label = adapter
+                .adapter_info()
+                .await
+                .unwrap_or_else(|_| "unknown".to_string());
+            let mut events = match adapter.events().await {
+                Ok(e) => e,
+                Err(e) => {
+                    warn!("Failed to subscribe to BLE events on {adapter_label}: {e:?}");
+                    last_err = Some(e);
+                    continue;
                 }
+            };
 
-                if let CentralEvent::ServiceDataAdvertisement {
-                    id: _,
-                    mut service_data,
-                } = event
-                {
-                    // Service data advertisement events always use the 128-bit
-                    // form, even though they're transmitted in 16-bit form.
-                    //
-                    // bluez doesn't filter properly, so we need to explicitly
-                    // check for service data UUIDs we care about.
-                    if let Some(d) = service_data.remove(&FIDO_CABLE_SERVICE) {
-                        if tx.send(d).await.is_err() {
-                            break;
-                        }
-                    }
-
-                    if let Some(d) = service_data.remove(&GOOGLE_CABLE_SERVICE) {
-                        if tx.send(d).await.is_err() {
-                            break;
-                        }
-                    }
-                }
+            if let Err(e) = adapter.start_scan(Self::get_scan_filter()).await {
+                warn!("Failed to start BLE scan on {adapter_label}: {e:?}");
+                last_err = Some(e);
+                continue;
             }
 
-            adapter.stop_scan().await.ok();
-        });
+            info!("Scanning for caBLE BLE beacons on Bluetooth adapter: {adapter_label}");
+            started_count += 1;
+
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                if let Ok(peripherals) = adapter.peripherals().await {
+                    for peripheral in peripherals {
+                        if let Ok(Some(mut props)) = peripheral.properties().await {
+                            if !forward_cable_service_data(&tx, &mut props.service_data).await {
+                                let _ = adapter.stop_scan().await;
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                loop {
+                    tokio::select! {
+                        _ = tx.closed() => break,
+                        maybe_event = events.next() => {
+                            let Some(event) = maybe_event else {
+                                break;
+                            };
+                            match event {
+                                CentralEvent::ServiceDataAdvertisement {
+                                    id: _,
+                                    mut service_data,
+                                } => {
+                                    if !forward_cable_service_data(&tx, &mut service_data).await {
+                                        break;
+                                    }
+                                }
+                                CentralEvent::DeviceDiscovered(id)
+                                | CentralEvent::DeviceUpdated(id) => {
+                                    if let Ok(peripheral) = adapter.peripheral(&id).await {
+                                        if let Ok(Some(mut props)) = peripheral.properties().await {
+                                            if !forward_cable_service_data(
+                                                &tx,
+                                                &mut props.service_data,
+                                            )
+                                            .await
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+
+                adapter.stop_scan().await.ok();
+            });
+        }
+
+        if started_count == 0 {
+            return Err(last_err
+                .map(WebauthnCError::from)
+                .unwrap_or(WebauthnCError::NoBluetoothAdapter));
+        }
 
         Ok(rx)
     }
