@@ -506,11 +506,11 @@ impl Token for Tunnel {
         U: UiCallback,
     {
         info!(
-            "caBLE tunnel: transmitting raw CTAP command (len={}, protocol_version={}): hex={}",
+            "caBLE tunnel: transmitting raw CTAP command (len={}, protocol_version={})",
             cbor.len(),
-            self.protocol_version,
-            hex::encode(cbor)
+            self.protocol_version
         );
+        trace!("caBLE tunnel: raw CTAP command hex={}", hex::encode(cbor));
         let f = CableFrame {
             protocol_version: self.protocol_version,
             message_type: CableFrameType::Ctap,
@@ -543,8 +543,13 @@ impl Token for Tunnel {
         if data.is_empty() {
             return Err(WebauthnCError::Closed);
         }
-        let err = CtapError::from(data.remove(0));
+        let status = data.remove(0);
+        let err = CtapError::from(status);
         if !err.is_ok() {
+            warn!(
+                "caBLE peer returned CTAP2 error: 0x{:02x} ({:?})",
+                status, err
+            );
             return Err(err.into());
         }
         Ok(data)
