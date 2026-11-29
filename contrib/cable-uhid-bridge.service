@@ -10,6 +10,8 @@ ExecStart=%h/.local/bin/cable-uhid-bridge
 Restart=on-failure
 RestartSec=3s
 Environment=RUST_LOG=info
+UnsetEnvironment=MANGOHUD
+Environment=MANGOHUD=0
 
 [Install]
 WantedBy=graphical-session.target
