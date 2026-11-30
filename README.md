@@ -46,6 +46,28 @@ sudo apt install ./cable-uhid-bridge_*_amd64.deb
 systemctl --user enable --now cable-uhid-bridge
 ```
 
+### Fedora / AlmaLinux (RPM)
+
+There is no prebuilt RPM; build one from a git checkout with `contrib/build-rpm.sh`. It targets Fedora and AlmaLinux / RHEL-compatible 9 and 10 (with EPEL), and uses the distribution's Rust toolchain and `cargo-rpm-macros`:
+
+```bash
+git clone https://github.com/baseman70/cable-uhid-bridge.git
+cd cable-uhid-bridge
+
+# Build dependencies (uses sudo; enables EPEL and CRB on EL9/EL10)
+./contrib/rpm/install-build-deps.sh
+
+# Binary and source RPMs are written to target/rpm/RPMS and target/rpm/SRPMS
+./contrib/build-rpm.sh
+
+sudo dnf install target/rpm/RPMS/*/cable-uhid-bridge-[0-9]*.rpm
+systemctl --user enable --now cable-uhid-bridge
+```
+
+Rust crates are bundled with `cargo vendor`, which is the only build step that needs network access. Extra arguments are passed to `rpmbuild`, for example `./contrib/build-rpm.sh --without check` to skip the unit tests.
+
+The package installs the binary to `/usr/bin`, the systemd user unit, the `uhid` udev rule and the `modules-load.d` entry, and loads `uhid` on installation.
+
 ### Install Script (Arch, Debian, Ubuntu, Fedora)
 
 The included `install.sh` script loads the `uhid` kernel module, installs `/etc/udev/rules.d/70-uhid.rules` (`TAG+="uaccess"` so the daemon runs unprivileged), builds the binary, and enables the systemd user service:
