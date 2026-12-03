@@ -4,6 +4,7 @@ use crate::stubs::*;
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use crypto_glue::{
@@ -17,7 +18,12 @@ use tokio::net::TcpStream;
 #[cfg(feature = "cable")]
 use tokio_tungstenite::{
     connect_async,
-    tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
+    tungstenite::{
+        client::IntoClientRequest,
+        http::HeaderValue,
+        protocol::{frame::coding::CloseCode, CloseFrame},
+        Message,
+    },
 };
 use tokio_tungstenite::{tungstenite::http::Uri, MaybeTlsStream, WebSocketStream};
 use webauthn_rs_proto::AuthenticatorTransport;
@@ -26,7 +32,7 @@ use crate::{
     cable::{
         btle::{Advertiser, FIDO_CABLE_SERVICE_U16},
         discovery::{Discovery, Eid},
-        framing::{CableFrame, CableFrameType, SHUTDOWN_COMMAND},
+        framing::{CableFrame, CableFrameType},
         noise::{CableNoise, Crypter},
         CableState, Psk,
     },
@@ -132,6 +138,7 @@ pub struct Tunnel {
     crypter: Crypter,
     info: GetInfoResponse,
     pub protocol_version: u32,
+    shutdown_sent: bool,
 }
 
 impl Tunnel {
@@ -168,7 +175,7 @@ impl Tunnel {
     }
 }
 
-fn detect_protocol_version(decrypted: &[u8]) -> u32 {
+fn detect_protocol_version(decrypted: &[u8]) -> (u32, usize) {
     let len = decrypted.len();
     // 16-bit padding check (Chromium DecodePaddedCBORMap16)
     if len >= 2 {
@@ -180,7 +187,7 @@ fn detect_protocol_version(decrypted: &[u8]) -> u32 {
                     "caBLE post-handshake: detected v2.0 (revision 0) via 16-bit padding (pad_len={}, total={})",
                     pad_len, len
                 );
-                return 0;
+                return (0, len - 2 - pad_len);
             }
         }
     }
@@ -195,7 +202,7 @@ fn detect_protocol_version(decrypted: &[u8]) -> u32 {
                     "caBLE post-handshake: detected v2.0 (revision 0) via 8-bit padding (pad_len={}, total={})",
                     pad_len, len
                 );
-                return 0;
+                return (0, len - 1 - pad_len);
             }
         }
     }
@@ -206,14 +213,14 @@ fn detect_protocol_version(decrypted: &[u8]) -> u32 {
             "caBLE post-handshake: detected v2.0 (revision 0) via 512-byte block alignment (total={})",
             len
         );
-        return 0;
+        return (0, len);
     }
 
     info!(
         "caBLE post-handshake: detected v2.1 (revision 1) unpadded (total={})",
         len
     );
-    1
+    (1, len)
 }
 
 impl Tunnel {
@@ -305,10 +312,10 @@ impl Tunnel {
         //
         // [0]: https://source.chromium.org/chromium/chromium/src/+/main:chrome/android/features/cablev2_authenticator/native/cablev2_authenticator_android.cc;l=688-693;drc=9d8024e69625a0c457a4999f4d1aca32c24eb494
         // [1]: https://source.chromium.org/chromium/chromium/src/+/main:device/fido/cable/fido_tunnel_device.cc;l=368-375;drc=52fa5a7f263b37149bcfbac06da00fec5abcc416
-        let protocol_version = detect_protocol_version(&v[..len]);
+        let (protocol_version, cbor_len) = detect_protocol_version(&v[..len]);
 
         let v: BTreeMap<u32, Value> =
-            serde_cbor_2::from_slice(&v[..len]).map_err(|_| WebauthnCError::Cbor)?;
+            serde_cbor_2::from_slice(&v[..cbor_len]).map_err(|_| WebauthnCError::Cbor)?;
 
         let frame = CablePostHandshake::try_from(v)?;
         trace!(?frame);
@@ -321,6 +328,7 @@ impl Tunnel {
             crypter,
             info,
             protocol_version,
+            shutdown_sent: false,
         };
 
         Ok(t)
@@ -393,6 +401,7 @@ impl Tunnel {
             crypter,
             info,
             protocol_version: 1,
+            shutdown_sent: false,
         };
 
         t.send_raw(&phm).await?;
@@ -483,6 +492,101 @@ impl Tunnel {
     pub async fn transmit_cbor<U: UiCallback>(&mut self, cbor: &[u8], ui: &U) -> Result<Vec<u8>, WebauthnCError> {
         self.transmit_raw(cbor, ui).await
     }
+
+    /// Sends the encrypted caBLE v2.1+ `Shutdown` frame (`0x00`) to inform the
+    /// mobile authenticator that no further CTAP2 commands will be sent on this
+    /// tunnel.
+    ///
+    /// For caBLE v2.0 (`protocol_version == 0`), there is no message-type framing
+    /// byte or shutdown command; callers should close the WebSocket directly.
+    pub async fn send_shutdown(&mut self) {
+        if self.protocol_version > 0 && !self.shutdown_sent {
+            self.shutdown_sent = true;
+            let shutdown = CableFrame {
+                protocol_version: self.protocol_version,
+                message_type: CableFrameType::Shutdown,
+                data: vec![],
+            };
+            match self.send(shutdown).await {
+                Ok(()) => info!("caBLE tunnel: sent Shutdown frame (0x00) to authenticator"),
+                Err(e) => debug!(
+                    "caBLE tunnel: failed to send Shutdown frame (peer may have closed): {:?}",
+                    e
+                ),
+            }
+        }
+    }
+
+    /// Completes graceful teardown of the caBLE WebSocket tunnel after
+    /// `send_shutdown()` (sending `Shutdown` first if it has not been sent yet).
+    pub async fn finish_close(mut self) {
+        self.close_gracefully(Duration::from_millis(500), Duration::from_secs(2))
+            .await;
+    }
+
+    async fn close_gracefully(
+        &mut self,
+        peer_close_wait: Duration,
+        close_handshake_timeout: Duration,
+    ) {
+        if self.protocol_version > 0 {
+            if !self.shutdown_sent {
+                let _ = tokio::time::timeout(close_handshake_timeout, self.send_shutdown()).await;
+            }
+
+            // Give the authenticator/relay a brief window to receive Shutdown and
+            // close first (draining any trailing Update frames to avoid TCP RST).
+            let peer_closed = tokio::time::timeout(peer_close_wait, async {
+                loop {
+                    match self.stream.next().await {
+                        None => return true,
+                        Some(Ok(Message::Close(_))) => {
+                            info!("caBLE tunnel: peer acknowledged Shutdown and closed WebSocket");
+                            return true;
+                        }
+                        Some(Ok(Message::Ping(p))) => {
+                            let _ = self.stream.send(Message::Pong(p)).await;
+                        }
+                        Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => continue,
+                        Some(Err(_)) => return true,
+                        Some(Ok(_)) => continue,
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false);
+
+            if peer_closed {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    self.stream.close(Some(CloseFrame {
+                        code: CloseCode::Normal,
+                        reason: "".into(),
+                    })),
+                )
+                .await;
+                return;
+            }
+        }
+
+        // Peer did not close within grace window (or protocol v2.0): send an
+        // explicit WebSocket Close(Normal) frame and wait briefly for ack.
+        let close_frame = CloseFrame {
+            code: CloseCode::Normal,
+            reason: "".into(),
+        };
+        let _ = tokio::time::timeout(close_handshake_timeout, async {
+            if self.stream.close(Some(close_frame)).await.is_ok() {
+                while let Some(msg) = self.stream.next().await {
+                    match msg {
+                        Ok(Message::Close(_)) | Err(_) => break,
+                        _ => continue,
+                    }
+                }
+            }
+        })
+        .await;
+    }
 }
 
 impl Debug for Tunnel {
@@ -560,9 +664,8 @@ impl Token for Tunnel {
     }
 
     async fn close(&mut self) -> Result<(), WebauthnCError> {
-        // We don't care if this errors
-        self.send(SHUTDOWN_COMMAND).await.ok();
-        self.stream.close(None).await.ok();
+        self.close_gracefully(Duration::from_millis(500), Duration::from_secs(2))
+            .await;
         Ok(())
     }
 }
@@ -703,5 +806,189 @@ mod test {
 
         let frame = CablePostHandshake::try_from(v).unwrap();
         assert_eq!(expected, frame);
+    }
+
+    #[derive(Debug)]
+    struct DummyUi;
+    impl UiCallback for DummyUi {
+        fn request_pin(&self) -> Option<String> {
+            None
+        }
+        fn request_touch(&self) {}
+        fn processing(&self) {}
+        fn fingerprint_enrollment_feedback(
+            &self,
+            _remaining_samples: u32,
+            _feedback: Option<crate::types::EnrollSampleStatus>,
+        ) {
+        }
+        fn cable_qr_code(&self, _request_type: crate::types::CableRequestType, _url: String) {}
+        fn dismiss_qr_code(&self) {}
+        fn cable_status_update(&self, _state: CableState) {}
+    }
+
+    /// Spins up a local loopback WebSocket server pretending to be a caBLE
+    /// authenticator, connects a `Tunnel` initiator to it, and returns both
+    /// the connected `Tunnel` and the server-side `(ws, crypter)` handle.
+    async fn setup_loopback_tunnel(
+        protocol_version: u32,
+    ) -> (
+        Tunnel,
+        tokio_tungstenite::WebSocketStream<TcpStream>,
+        Crypter,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let uri: Uri = format!("ws://{addr}/cable/connect/010203/001122").parse().unwrap();
+
+        let psk: Psk = [0x42; 32];
+        let local_identity = crypto_glue::ecdh_p256::new_secret();
+        let peer_pub = local_identity.public_key();
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                tcp,
+                |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    resp.headers_mut().insert(
+                        "Sec-WebSocket-Protocol",
+                        HeaderValue::from_static("fido.cable"),
+                    );
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+
+            // Receive initiator handshake
+            let init_msg = match ws.next().await.unwrap().unwrap() {
+                Message::Binary(b) => b,
+                other => panic!("Expected binary handshake, got {:?}", other),
+            };
+            let (mut responder_crypter, resp_msg) =
+                CableNoise::build_responder(None, psk, Some(&peer_pub), &init_msg).unwrap();
+            ws.send(Message::Binary(resp_msg.into())).await.unwrap();
+
+            // Send post-handshake GetInfoResponse
+            let mut phm = hex::decode(
+                "a101583aa40181684649444f5f325f300350f24a8e70d0d3f82c293732523cc4de5a04a262726bf5627576f5098268696e7465726e616c66687962726964",
+            )
+            .unwrap();
+            if protocol_version == 0 {
+                // Pad to 512-byte boundary with 16-bit padding indicator so
+                // detect_protocol_version identifies v2.0 (revision 0).
+                let pad_len = 512 - phm.len() - 2;
+                phm.extend(std::iter::repeat(0u8).take(pad_len));
+                phm.extend_from_slice(&(pad_len as u16).to_le_bytes());
+            } else {
+                responder_crypter.use_new_construction();
+            }
+
+            let enc_phm = responder_crypter.encrypt(&phm).unwrap();
+            ws.send(Message::Binary(enc_phm.into())).await.unwrap();
+
+            (ws, responder_crypter)
+        });
+
+        let ui = DummyUi;
+        let tunnel = Tunnel::connect_initiator(&uri, psk, local_identity, &ui)
+            .await
+            .unwrap();
+        let (ws, responder_crypter) = server_task.await.unwrap();
+        assert_eq!(tunnel.protocol_version, protocol_version);
+        (tunnel, ws, responder_crypter)
+    }
+
+    #[tokio::test]
+    async fn shutdown_v21_sends_shutdown_frame_and_completes_on_peer_close() {
+        let (mut tunnel, mut server_ws, mut server_crypter) = setup_loopback_tunnel(1).await;
+
+        let server_task = tokio::spawn(async move {
+            // Peer waits for encrypted Shutdown frame (0x00)
+            let msg = server_ws.next().await.unwrap().unwrap();
+            let bin = match msg {
+                Message::Binary(b) => b,
+                other => panic!("Expected binary Shutdown frame, got {:?}", other),
+            };
+            let mut buf = bin.to_vec();
+            let len = server_crypter.decrypt(&mut buf).unwrap();
+            let frame = CableFrame::from_bytes(1, &buf[..len]);
+            assert_eq!(frame.message_type, CableFrameType::Shutdown);
+            assert!(frame.data.is_empty());
+
+            // Simulate authenticator immediately closing upon receiving Shutdown
+            server_ws
+                .close(Some(CloseFrame {
+                    code: CloseCode::Normal,
+                    reason: "".into(),
+                }))
+                .await
+                .unwrap();
+        });
+
+        let start = std::time::Instant::now();
+        tunnel.send_shutdown().await;
+        tunnel.finish_close().await;
+        server_task.await.unwrap();
+
+        // Should complete far below the 500ms fallback window because peer closed promptly
+        assert!(start.elapsed() < Duration::from_millis(400));
+    }
+
+    #[tokio::test]
+    async fn shutdown_v21_sends_ws_close_when_peer_does_not_close() {
+        let (mut tunnel, mut server_ws, mut server_crypter) = setup_loopback_tunnel(1).await;
+
+        let server_task = tokio::spawn(async move {
+            // 1. Expect encrypted Shutdown frame
+            let msg = server_ws.next().await.unwrap().unwrap();
+            let bin = match msg {
+                Message::Binary(b) => b,
+                other => panic!("Expected binary Shutdown frame, got {:?}", other),
+            };
+            let mut buf = bin.to_vec();
+            let len = server_crypter.decrypt(&mut buf).unwrap();
+            assert_eq!(
+                CableFrame::from_bytes(1, &buf[..len]).message_type,
+                CableFrameType::Shutdown
+            );
+
+            // 2. Peer does NOT close on its own; expect client WebSocket Close(Normal)
+            let next_msg = server_ws.next().await.unwrap().unwrap();
+            match next_msg {
+                Message::Close(Some(cf)) => assert_eq!(cf.code, CloseCode::Normal),
+                Message::Close(None) => {}
+                other => panic!("Expected WebSocket Close frame, got {:?}", other),
+            }
+        });
+
+        tunnel.send_shutdown().await;
+        tunnel
+            .close_gracefully(Duration::from_millis(50), Duration::from_millis(500))
+            .await;
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_v20_skips_shutdown_frame_and_sends_ws_close() {
+        let (mut tunnel, mut server_ws, _server_crypter) = setup_loopback_tunnel(0).await;
+
+        let server_task = tokio::spawn(async move {
+            // Protocol v2.0 has no Shutdown message type; first frame must be WS Close
+            let next_msg = server_ws.next().await.unwrap().unwrap();
+            match next_msg {
+                Message::Close(Some(cf)) => assert_eq!(cf.code, CloseCode::Normal),
+                Message::Close(None) => {}
+                other => panic!(
+                    "Expected WebSocket Close frame for v2.0 (no binary Shutdown), got {:?}",
+                    other
+                ),
+            }
+        });
+
+        tunnel.send_shutdown().await;
+        tunnel.finish_close().await;
+        server_task.await.unwrap();
     }
 }
