@@ -74,6 +74,13 @@ async fn main() -> Result<()> {
     println!("   Awaiting WebAuthn requests...\n");
 
     let mut engine = BridgeEngine::new();
+    if std::env::var("CABLE_DROP_ALLOW_LIST")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+    {
+        engine.drop_allow_list = true;
+        println!("CABLE_DROP_ALLOW_LIST enabled: sign-in requests are sent to the phone without an allowList.\n");
+    }
 
     loop {
         match token.read_event() {
@@ -298,6 +305,16 @@ async fn handle_cable_transaction(
         match action {
             EngineCborAction::SendResponse(resp) => {
                 bridge_ui.notify_done();
+                if let Some(flags) = extract_auth_data_flags(&resp) {
+                    debug!(
+                        "Response authData flags 0x{:02x}: UP={} UV={} backup-eligible={} backed-up={}",
+                        flags,
+                        flags & 0x01 != 0,
+                        flags & 0x04 != 0,
+                        flags & 0x08 != 0,
+                        flags & 0x10 != 0
+                    );
+                }
                 if is_make_cred {
                     info!(
                         "Received created credential ({} bytes) from phone!",
@@ -317,6 +334,16 @@ async fn handle_cable_transaction(
                     let cred_id_hex = extract_assertion_credential_id(&resp)
                         .map(|id| hex::encode(&id))
                         .unwrap_or_else(|| "unspecified (discoverable passkey)".to_string());
+                    if let Some(handle) = extract_assertion_user_handle(&resp) {
+                        debug!(
+                            "Assertion user handle ({} bytes): {}",
+                            handle.len(),
+                            String::from_utf8(handle.clone())
+                                .unwrap_or_else(|_| hex::encode(&handle))
+                        );
+                    } else {
+                        debug!("Assertion carries no user handle");
+                    }
                     println!("\n✅ Successfully authenticated with phone passkey!");
                     println!("   Authenticated Credential ID: {}", cred_id_hex);
                     println!("   Relying Party: {}\n", rp_id);
