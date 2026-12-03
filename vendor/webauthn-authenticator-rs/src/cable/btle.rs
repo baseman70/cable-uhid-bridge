@@ -250,3 +250,43 @@ impl Scanner {
 impl Drop for Scanner {
     fn drop(&mut self) {}
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn forward_cable_service_data_forwards_fido_and_google_uuids() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut service_data = HashMap::new();
+        service_data.insert(FIDO_CABLE_SERVICE, vec![0x01, 0x02]);
+        service_data.insert(GOOGLE_CABLE_SERVICE, vec![0x03, 0x04]);
+
+        assert!(forward_cable_service_data(&tx, &mut service_data).await);
+        assert_eq!(rx.recv().await, Some(vec![0x01, 0x02]));
+        assert_eq!(rx.recv().await, Some(vec![0x03, 0x04]));
+        assert!(service_data.is_empty());
+    }
+
+    #[tokio::test]
+    async fn forward_cable_service_data_ignores_unrelated_uuids() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let other_uuid = uuid_from_u16(0x180f); // Battery Service
+        let mut service_data = HashMap::new();
+        service_data.insert(other_uuid, vec![0x99]);
+
+        assert!(forward_cable_service_data(&tx, &mut service_data).await);
+        assert!(rx.try_recv().is_err());
+        assert!(service_data.contains_key(&other_uuid));
+    }
+
+    #[tokio::test]
+    async fn forward_cable_service_data_returns_false_when_receiver_closed() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+
+        let mut service_data = HashMap::new();
+        service_data.insert(FIDO_CABLE_SERVICE, vec![0xAA]);
+        assert!(!forward_cable_service_data(&tx, &mut service_data).await);
+    }
+}

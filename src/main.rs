@@ -74,10 +74,7 @@ async fn main() -> Result<()> {
     println!("   Awaiting WebAuthn requests...\n");
 
     let mut engine = BridgeEngine::new();
-    if std::env::var("CABLE_DROP_ALLOW_LIST")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false)
-    {
+    if is_env_flag_enabled(std::env::var("CABLE_DROP_ALLOW_LIST").ok().as_deref()) {
         engine.drop_allow_list = true;
         println!("CABLE_DROP_ALLOW_LIST enabled: sign-in requests are sent to the phone without an allowList.\n");
     }
@@ -365,5 +362,28 @@ async fn handle_cable_transaction(
         }
     } else {
         bridge_ui.close();
+    }
+}
+
+fn is_env_flag_enabled(val: Option<&str>) -> bool {
+    val.map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_env_flag_enabled;
+
+    #[test]
+    fn test_is_env_flag_enabled() {
+        assert!(is_env_flag_enabled(Some("1")));
+        assert!(is_env_flag_enabled(Some("true")));
+        assert!(is_env_flag_enabled(Some("TRUE")));
+        assert!(is_env_flag_enabled(Some(" yes ")));
+        assert!(!is_env_flag_enabled(None));
+        assert!(!is_env_flag_enabled(Some("")));
+        assert!(!is_env_flag_enabled(Some("0")));
+        assert!(!is_env_flag_enabled(Some("false")));
+        assert!(!is_env_flag_enabled(Some("no")));
     }
 }

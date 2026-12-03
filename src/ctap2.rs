@@ -1485,4 +1485,120 @@ mod tests {
         assert_eq!(req.rp_id, "webauthn.io");
         assert_eq!(req.client_data_hash, hash);
     }
+
+    #[test]
+    fn test_replace_allow_list_replaces_and_preserves_other_fields() {
+        let hash = vec![0x33; 32];
+        let old_cred = vec![0x01, 0x02];
+        let new_cred_a = vec![0xAA, 0xBB];
+        let new_cred_b = vec![0xCC, 0xDD];
+
+        let map = vec![
+            (Value::Integer(1.into()), Value::Text("example.com".into())),
+            (Value::Integer(2.into()), Value::Bytes(hash.clone())),
+            (
+                Value::Integer(3.into()),
+                Value::Array(vec![Value::Map(vec![
+                    (Value::Text("id".into()), Value::Bytes(old_cred)),
+                    (Value::Text("type".into()), Value::Text("public-key".into())),
+                ])]),
+            ),
+            (
+                Value::Integer(5.into()),
+                Value::Map(vec![
+                    (Value::Text("up".into()), Value::Bool(true)),
+                    (Value::Text("uv".into()), Value::Bool(true)),
+                ]),
+            ),
+        ];
+
+        let mut cbor = vec![CTAP_CMD_GET_ASSERTION];
+        ciborium::ser::into_writer(&Value::Map(map), &mut cbor).unwrap();
+
+        let replaced =
+            replace_allow_list(&cbor, &[new_cred_a.clone(), new_cred_b.clone()]).unwrap();
+        assert_eq!(replaced[0], CTAP_CMD_GET_ASSERTION);
+
+        let parsed = parse_assertion_request(&replaced);
+        assert_eq!(parsed.rp_id, "example.com");
+        assert_eq!(parsed.client_data_hash, hash);
+        assert!(parsed.user_presence);
+        assert!(parsed.user_verification);
+        assert_eq!(parsed.allow_list, vec![new_cred_a, new_cred_b]);
+    }
+
+    #[test]
+    fn test_replace_allow_list_empty_removes_key_and_handles_invalid_cbor() {
+        let map = vec![
+            (Value::Integer(1.into()), Value::Text("example.com".into())),
+            (
+                Value::Integer(3.into()),
+                Value::Array(vec![Value::Map(vec![
+                    (Value::Text("id".into()), Value::Bytes(vec![0x11])),
+                    (Value::Text("type".into()), Value::Text("public-key".into())),
+                ])]),
+            ),
+        ];
+        let mut cbor = vec![CTAP_CMD_GET_ASSERTION];
+        ciborium::ser::into_writer(&Value::Map(map), &mut cbor).unwrap();
+
+        let stripped = replace_allow_list(&cbor, &[]).unwrap();
+        let parsed = parse_assertion_request(&stripped);
+        assert_eq!(parsed.rp_id, "example.com");
+        assert_eq!(parsed.allow_list_len, 0);
+        assert!(parsed.allow_list.is_empty());
+
+        // Empty, truncated, and non-map payloads return None
+        assert_eq!(replace_allow_list(&[], &[]), None);
+        assert_eq!(replace_allow_list(&[CTAP_CMD_GET_ASSERTION], &[]), None);
+        assert_eq!(
+            replace_allow_list(&[CTAP_CMD_GET_ASSERTION, 0xff, 0xff], &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn test_extract_assertion_user_handle_present_and_absent() {
+        let handle = b"user-42".to_vec();
+        let map_with_user = vec![(
+            Value::Integer(4.into()),
+            Value::Map(vec![
+                (Value::Text("id".into()), Value::Bytes(handle.clone())),
+                (Value::Text("name".into()), Value::Text("alice".into())),
+            ]),
+        )];
+        let mut cbor = Vec::new();
+        ciborium::ser::into_writer(&Value::Map(map_with_user), &mut cbor).unwrap();
+        assert_eq!(extract_assertion_user_handle(&cbor), Some(handle));
+
+        let map_without_user = vec![(Value::Integer(2.into()), Value::Bytes(vec![0u8; 37]))];
+        let mut cbor_no_user = Vec::new();
+        ciborium::ser::into_writer(&Value::Map(map_without_user), &mut cbor_no_user).unwrap();
+        assert_eq!(extract_assertion_user_handle(&cbor_no_user), None);
+
+        assert_eq!(extract_assertion_user_handle(&[0xff, 0xff]), None);
+    }
+
+    #[test]
+    fn test_extract_auth_data_flags_valid_and_truncated() {
+        let mut auth_data = vec![0u8; 37];
+        auth_data[32] = 0x1d; // UP | UV | BE | BS
+        let map = vec![(Value::Integer(2.into()), Value::Bytes(auth_data))];
+        let mut cbor = Vec::new();
+        ciborium::ser::into_writer(&Value::Map(map), &mut cbor).unwrap();
+        assert_eq!(extract_auth_data_flags(&cbor), Some(0x1d));
+
+        // Truncated authData (< 33 bytes) has no flags byte
+        let short_map = vec![(Value::Integer(2.into()), Value::Bytes(vec![0u8; 32]))];
+        let mut cbor_short = Vec::new();
+        ciborium::ser::into_writer(&Value::Map(short_map), &mut cbor_short).unwrap();
+        assert_eq!(extract_auth_data_flags(&cbor_short), None);
+
+        // Missing key 2 and invalid CBOR
+        let empty_map: Vec<(Value, Value)> = Vec::new();
+        let mut cbor_empty = Vec::new();
+        ciborium::ser::into_writer(&Value::Map(empty_map), &mut cbor_empty).unwrap();
+        assert_eq!(extract_auth_data_flags(&cbor_empty), None);
+        assert_eq!(extract_auth_data_flags(&[0xff]), None);
+    }
 }
