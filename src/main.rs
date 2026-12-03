@@ -9,9 +9,7 @@ use anyhow::Result;
 use ctaphid_types::{Channel, Command};
 use tracing::{debug, error, info};
 use tracing_subscriber::{filter::LevelFilter, EnvFilter};
-use webauthn_authenticator_rs::{
-    cable::connect_cable_tunnel, transport::Token, types::CableRequestType,
-};
+use webauthn_authenticator_rs::{cable::connect_cable_tunnel, types::CableRequestType};
 
 use bridge_ui::BridgeUi;
 use ctap2::*;
@@ -64,9 +62,7 @@ async fn main() -> Result<()> {
         Ok(t) => t,
         Err(e) => {
             eprintln!("\n❌ Failed to open /dev/uhid: {}", e);
-            eprintln!("\n👉 To run cable-uhid-bridge, either run with sudo:");
-            eprintln!("   sudo ./target/debug/cable-uhid-bridge");
-            eprintln!("\n👉 Or configure a udev rule for your user:");
+            eprintln!("\n👉 Configure a udev rule for unprivileged access (recommended):");
             eprintln!("   echo 'KERNEL==\"uhid\", TAG+=\"uaccess\"' | sudo tee /etc/udev/rules.d/70-uhid.rules");
             eprintln!("   sudo modprobe uhid && sudo udevadm trigger -s misc -a name=uhid\n");
             return Err(e);
@@ -78,9 +74,12 @@ async fn main() -> Result<()> {
     println!("   Awaiting WebAuthn requests...\n");
 
     let mut engine = BridgeEngine::new();
-    if std::env::var_os("CABLE_DROP_ALLOW_LIST").is_some() {
+    if std::env::var("CABLE_DROP_ALLOW_LIST")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+    {
         engine.drop_allow_list = true;
-        println!("ℹ️  CABLE_DROP_ALLOW_LIST set: sign-in requests are sent to the phone without an allowList.\n");
+        println!("CABLE_DROP_ALLOW_LIST enabled: sign-in requests are sent to the phone without an allowList.\n");
     }
 
     loop {
@@ -187,15 +186,39 @@ async fn handle_cable_transaction(
     let bridge_ui = BridgeUi::new(rp_id.to_string());
     let ui_clone = bridge_ui.clone();
     let data_vec = data.to_vec();
+    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut cancel_tx = Some(cancel_tx);
 
     let cable_task = tokio::spawn(async move {
-        let mut tunnel = connect_cable_tunnel(req_type, &ui_clone).await?;
-        let resp = tunnel.transmit_cbor(&data_vec, &ui_clone).await;
-        // Hang up properly: send the caBLE Shutdown frame and close the WebSocket so the
-        // phone sees the session end instead of a dropped connection. Bounded so a stalled
-        // relay cannot hold back the response to the browser.
-        let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), tunnel.close()).await;
-        Ok::<Vec<u8>, anyhow::Error>(resp?)
+        let mut tunnel = tokio::select! {
+            res = connect_cable_tunnel(req_type, &ui_clone) => res?,
+            _ = &mut cancel_rx => {
+                return Err(anyhow::anyhow!("caBLE session cancelled before tunnel connected"));
+            }
+        };
+
+        let resp_res = tokio::select! {
+            res = tunnel.transmit_cbor(&data_vec, &ui_clone) => Some(res),
+            _ = &mut cancel_rx => None,
+        };
+
+        // Send the encrypted caBLE Shutdown frame (0x00) immediately so mobile
+        // authenticators (e.g. Microsoft Authenticator on Android) terminate
+        // the connection right away instead of hanging for 30-60 seconds.
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(1), tunnel.send_shutdown()).await;
+
+        // Complete the WebSocket close handshake asynchronously so we do not add
+        // round-trip latency before returning the CTAP response to the browser.
+        tokio::spawn(async move {
+            tunnel.finish_close().await;
+        });
+
+        match resp_res {
+            Some(Ok(resp)) => Ok::<Vec<u8>, anyhow::Error>(resp),
+            Some(Err(e)) => Err(e.into()),
+            None => Err(anyhow::anyhow!("caBLE session cancelled")),
+        }
     });
 
     let mut last_keepalive = std::time::Instant::now();
@@ -204,16 +227,25 @@ async fn handle_cable_transaction(
         if cable_task.is_finished() {
             match cable_task.await {
                 Ok(Ok(resp)) => break TransactionResult::Success(resp),
-                Ok(Err(e)) => break TransactionResult::Failed(e.to_string()),
+                Ok(Err(e)) => {
+                    error!("caBLE transaction failed: {}", e);
+                    break TransactionResult::Failed(e.to_string());
+                }
                 Err(e) => {
-                    break TransactionResult::Failed(format!("caBLE worker task panicked: {:?}", e))
+                    error!("caBLE worker task panicked: {:?}", e);
+                    break TransactionResult::Failed(format!(
+                        "caBLE worker task panicked: {:?}",
+                        e
+                    ));
                 }
             }
         }
 
         if bridge_ui.is_cancelled() {
             info!("caBLE session cancelled by user via UI modal");
-            cable_task.abort();
+            if let Some(tx) = cancel_tx.take() {
+                let _ = tx.send(());
+            }
             break TransactionResult::UserCancelled;
         }
 
@@ -232,7 +264,9 @@ async fn handle_cable_transaction(
                             "Host cancelled WebAuthn session on channel {:?} via CTAPHID_CANCEL",
                             in_ch
                         );
-                        cable_task.abort();
+                        if let Some(tx) = cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
                         break TransactionResult::HostCancelled;
                     }
                 }
@@ -243,7 +277,9 @@ async fn handle_cable_transaction(
                             in_ch
                         );
                         let _ = token.handle_init(in_ch, &in_data);
-                        cable_task.abort();
+                        if let Some(tx) = cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
                         break TransactionResult::HostReset;
                     } else {
                         // Init on broadcast or different channel (e.g. concurrent background scan)

@@ -276,8 +276,9 @@ impl BridgeEngine {
                     expanded = replace_allow_list(data, &[]);
                 }
 
-                let (cable_payload, _summary) =
+                let (cable_payload, summary) =
                     prepare_get_assertion_for_cable(expanded.as_deref().unwrap_or(data));
+                tracing::debug!("Prepared GetAssertion for caBLE: {}", summary);
                 EngineCborAction::StartCableTransaction {
                     req_type: CableRequestType::GetAssertion,
                     rp_id: assertion_req.rp_id,
@@ -292,7 +293,7 @@ impl BridgeEngine {
                 }
 
                 let (cable_payload, summary) = prepare_make_credential_for_cable(data);
-                tracing::debug!("MakeCredential request: {}", summary);
+                tracing::debug!("Prepared MakeCredential for caBLE: {}", summary);
                 let rp_id = extract_make_credential_rp_id(&cable_payload);
 
                 // Intercept and reject browser dummy touch / selection probes

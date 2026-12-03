@@ -1,8 +1,10 @@
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use webauthn_authenticator_rs::{
     types::{CableRequestType, CableState, EnrollSampleStatus},
     ui::UiCallback,
@@ -78,15 +80,88 @@ impl BridgeUi {
     }
 }
 
+const RUNUSER_PATHS: &[&str] = &["/usr/sbin/runuser", "/sbin/runuser", "/usr/bin/runuser"];
+
+/// Validates that `path` is an absolute regular file owned by root or `allowed_uid`,
+/// and is not world-writable (nor group-writable when owned by root).
+pub fn is_safe_executable(path: &Path, allowed_uid: u32) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let uid = meta.uid();
+    if uid != 0 && uid != allowed_uid {
+        return false;
+    }
+    let mode = meta.mode();
+    if (mode & 0o002) != 0 {
+        return false;
+    }
+    if uid == 0 && (mode & 0o020) != 0 {
+        return false;
+    }
+    true
+}
+
+/// Validates a non-root POSIX username before passing it to `runuser -u`.
+pub fn is_valid_unix_username(user: &str) -> bool {
+    if user.is_empty() || user.len() > 32 || user == "root" {
+        return false;
+    }
+    let mut bytes = user.bytes();
+    let first = match bytes.next() {
+        Some(b) => b,
+        None => return false,
+    };
+    if !(first.is_ascii_lowercase() || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Parses a strictly numeric, non-root UID string (e.g. `SUDO_UID`).
+pub fn parse_non_root_uid(uid_str: &str) -> Option<u32> {
+    if uid_str.is_empty() || !uid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let uid: u32 = uid_str.parse().ok()?;
+    (uid != 0).then_some(uid)
+}
+
+/// Validates a `WAYLAND_DISPLAY` socket name (single filename, no path separators or traversal).
+pub fn is_valid_wayland_display(display: &str) -> bool {
+    !display.is_empty()
+        && !display.contains('/')
+        && !display.contains("..")
+        && !display.contains('\0')
+}
+
+fn find_trusted_runuser() -> Option<&'static Path> {
+    for candidate in RUNUSER_PATHS {
+        let path = Path::new(candidate);
+        if is_safe_executable(path, 0) {
+            return Some(path);
+        }
+    }
+    None
+}
+
 /// Resolves the executable path, handling Linux's `/proc/self/exe -> path (deleted)`
 /// symlink behavior when a binary has been updated or recompiled on disk.
-pub fn resolve_executable_path(mut exe: std::path::PathBuf) -> std::path::PathBuf {
+/// Only falls back to the stripped path if it passes ownership and permission checks.
+pub fn resolve_executable_path(mut exe: PathBuf) -> PathBuf {
     if !exe.exists() {
         let s = exe.to_string_lossy();
-        if s.ends_with(" (deleted)") {
-            let clean = s.trim_end_matches(" (deleted)");
-            let clean_path = std::path::PathBuf::from(clean);
-            if clean_path.exists() {
+        if let Some(clean) = s.strip_suffix(" (deleted)") {
+            let clean_path = PathBuf::from(clean);
+            let euid = unsafe { libc::geteuid() };
+            if is_safe_executable(&clean_path, euid) {
                 exe = clean_path;
             }
         }
@@ -136,26 +211,65 @@ impl UiCallback for BridgeUi {
 
         // Spawn GUI window
         if let Ok(exe_path) = std::env::current_exe() {
-            let exe = resolve_executable_path(exe_path);
-            let mut cmd = if unsafe { libc::getuid() } == 0 {
-                if let Ok(sudo_user) = std::env::var("SUDO_USER") {
-                    let mut c = Command::new("runuser");
-                    c.arg("-u").arg(&sudo_user).arg("--").arg(&exe);
-                    let sudo_uid = std::env::var("SUDO_UID").unwrap_or_else(|_| "1000".into());
-                    let xdg = format!("/run/user/{}", sudo_uid);
-                    c.env("XDG_RUNTIME_DIR", &xdg);
-                    if let Ok(w) = std::env::var("WAYLAND_DISPLAY") {
-                        c.env("WAYLAND_DISPLAY", w);
-                    } else if std::path::Path::new(&format!("{}/wayland-1", xdg)).exists() {
-                        c.env("WAYLAND_DISPLAY", "wayland-1");
-                    } else if std::path::Path::new(&format!("{}/wayland-0", xdg)).exists() {
-                        c.env("WAYLAND_DISPLAY", "wayland-0");
-                    }
-                    c
-                } else {
-                    Command::new(exe)
+            let is_privileged = unsafe { libc::getuid() == 0 || libc::geteuid() == 0 };
+
+            let mut cmd = if is_privileged {
+                if !exe_path.exists() || exe_path.to_string_lossy().ends_with(" (deleted)") {
+                    warn!("Refusing to spawn GUI while privileged: executable replaced on disk");
+                    return;
                 }
+
+                let sudo_user = match std::env::var("SUDO_USER") {
+                    Ok(u) if is_valid_unix_username(&u) => u,
+                    _ => {
+                        warn!("Refusing to spawn GUI as root without valid SUDO_USER");
+                        return;
+                    }
+                };
+
+                let raw_uid = std::env::var("SUDO_UID").ok();
+                let sudo_uid = match raw_uid.as_deref().and_then(parse_non_root_uid) {
+                    Some(uid) => uid,
+                    None => {
+                        warn!("Refusing to spawn GUI as root without valid SUDO_UID");
+                        return;
+                    }
+                };
+
+                if !is_safe_executable(&exe_path, sudo_uid) {
+                    error!("Refusing to spawn GUI: unsafe executable {:?}", exe_path);
+                    return;
+                }
+
+                let runuser_path = match find_trusted_runuser() {
+                    Some(p) => p,
+                    None => {
+                        error!("Refusing to spawn GUI as root: trusted runuser not found");
+                        return;
+                    }
+                };
+
+                let mut c = Command::new(runuser_path);
+                c.arg("-u").arg(&sudo_user).arg("--").arg(&exe_path);
+                let xdg = format!("/run/user/{}", sudo_uid);
+                c.env("XDG_RUNTIME_DIR", &xdg);
+                if let Ok(w) = std::env::var("WAYLAND_DISPLAY") {
+                    if is_valid_wayland_display(&w) {
+                        c.env("WAYLAND_DISPLAY", w);
+                    }
+                } else if Path::new(&format!("{}/wayland-1", xdg)).exists() {
+                    c.env("WAYLAND_DISPLAY", "wayland-1");
+                } else if Path::new(&format!("{}/wayland-0", xdg)).exists() {
+                    c.env("WAYLAND_DISPLAY", "wayland-0");
+                }
+                c
             } else {
+                let exe = resolve_executable_path(exe_path);
+                let euid = unsafe { libc::geteuid() };
+                if !is_safe_executable(&exe, euid) {
+                    error!("Refusing to spawn GUI: unsafe executable {:?}", exe);
+                    return;
+                }
                 Command::new(exe)
             };
 
@@ -274,5 +388,47 @@ mod tests {
         let fake = std::path::PathBuf::from("/nonexistent/binary/path");
         let resolved = resolve_executable_path(fake.clone());
         assert_eq!(resolved, fake);
+    }
+
+    #[test]
+    fn test_is_valid_unix_username() {
+        assert!(is_valid_unix_username("alice"));
+        assert!(is_valid_unix_username("_svc-user_1"));
+        assert!(!is_valid_unix_username(""));
+        assert!(!is_valid_unix_username("root"));
+        assert!(!is_valid_unix_username("Alice"));
+        assert!(!is_valid_unix_username("-bad"));
+        assert!(!is_valid_unix_username("bad/user"));
+        assert!(!is_valid_unix_username(&"a".repeat(33)));
+    }
+
+    #[test]
+    fn test_parse_non_root_uid() {
+        assert_eq!(parse_non_root_uid("1000"), Some(1000));
+        assert_eq!(parse_non_root_uid("0"), None);
+        assert_eq!(parse_non_root_uid(""), None);
+        assert_eq!(parse_non_root_uid("-1"), None);
+        assert_eq!(parse_non_root_uid("1000a"), None);
+    }
+
+    #[test]
+    fn test_is_valid_wayland_display() {
+        assert!(is_valid_wayland_display("wayland-0"));
+        assert!(is_valid_wayland_display("wayland-1"));
+        assert!(!is_valid_wayland_display(""));
+        assert!(!is_valid_wayland_display("foo/wayland-0"));
+        assert!(!is_valid_wayland_display(".."));
+        assert!(!is_valid_wayland_display("wayland\0"));
+    }
+
+    #[test]
+    fn test_is_safe_executable() {
+        assert!(is_safe_executable(Path::new("/bin/sh"), 1000));
+        assert!(!is_safe_executable(Path::new("/tmp"), 0));
+        assert!(!is_safe_executable(Path::new("relative/path"), 0));
+        assert!(!is_safe_executable(
+            Path::new("/nonexistent/binary/path"),
+            0
+        ));
     }
 }
