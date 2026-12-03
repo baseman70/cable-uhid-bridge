@@ -62,9 +62,7 @@ async fn main() -> Result<()> {
         Ok(t) => t,
         Err(e) => {
             eprintln!("\n❌ Failed to open /dev/uhid: {}", e);
-            eprintln!("\n👉 To run cable-uhid-bridge, either run with sudo:");
-            eprintln!("   sudo ./target/debug/cable-uhid-bridge");
-            eprintln!("\n👉 Or configure a udev rule for your user:");
+            eprintln!("\n👉 Configure a udev rule for unprivileged access (recommended):");
             eprintln!("   echo 'KERNEL==\"uhid\", TAG+=\"uaccess\"' | sudo tee /etc/udev/rules.d/70-uhid.rules");
             eprintln!("   sudo modprobe uhid && sudo udevadm trigger -s misc -a name=uhid\n");
             return Err(e);
@@ -200,8 +198,8 @@ async fn handle_cable_transaction(
         // Send the encrypted caBLE Shutdown frame (0x00) immediately so mobile
         // authenticators (e.g. Microsoft Authenticator on Android) terminate
         // the connection right away instead of hanging for 30-60 seconds.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), tunnel.send_shutdown())
-            .await;
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(1), tunnel.send_shutdown()).await;
 
         // Complete the WebSocket close handshake asynchronously so we do not add
         // round-trip latency before returning the CTAP response to the browser.
@@ -222,9 +220,16 @@ async fn handle_cable_transaction(
         if cable_task.is_finished() {
             match cable_task.await {
                 Ok(Ok(resp)) => break TransactionResult::Success(resp),
-                Ok(Err(e)) => break TransactionResult::Failed(e.to_string()),
+                Ok(Err(e)) => {
+                    error!("caBLE transaction failed: {}", e);
+                    break TransactionResult::Failed(e.to_string());
+                }
                 Err(e) => {
-                    break TransactionResult::Failed(format!("caBLE worker task panicked: {:?}", e))
+                    error!("caBLE worker task panicked: {:?}", e);
+                    break TransactionResult::Failed(format!(
+                        "caBLE worker task panicked: {:?}",
+                        e
+                    ));
                 }
             }
         }
