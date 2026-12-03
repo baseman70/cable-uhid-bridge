@@ -39,4 +39,4 @@ jobs:
 
       - name: Run vendored caBLE test suite
         run: |
-          cargo test --manifest-path vendor/webauthn-authenticator-rs/Cargo.toml --features cable -- cable:: --verbose
+          cargo test --manifest-path vendor/webauthn-authenticator-rs/Cargo.toml --features cable --lib --verbose -- cable::
