@@ -18,7 +18,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libdbus-1-dev libclang-dev libxkbcommon-dev
+          sudo apt-get install -y build-essential pkg-config libdbus-1-dev libclang-dev libxkbcommon-dev libudev-dev libssl-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -38,4 +38,5 @@ jobs:
         run: cargo test --verbose
 
       - name: Run vendored caBLE test suite
-        run: cargo test --manifest-path vendor/webauthn-authenticator-rs/Cargo.toml --features cable -- cable:: --verbose
+        run: |
+          cargo test --manifest-path vendor/webauthn-authenticator-rs/Cargo.toml --features cable -- cable:: --verbose
