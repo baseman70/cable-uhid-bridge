@@ -7,7 +7,7 @@
 %bcond check 1
 
 Name:           cable-uhid-bridge
-Version:        0.1.1
+Version:        0.1.2
 Release:        1%{?dist}
 Summary:        Virtual USB FIDO2 token bridge for mobile passkeys (caBLE v2)
 
