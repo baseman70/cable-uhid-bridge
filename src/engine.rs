@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use webauthn_authenticator_rs::types::CableRequestType;
 
@@ -127,6 +128,18 @@ pub struct BridgeEngine {
     /// For relying parties that name a single credential the phone does not hold even
     /// though another of the user's registered credentials lives on the phone.
     pub drop_allow_list: bool,
+    /// The credential the phone last signed with, per relying party.
+    ///
+    /// The bridge cannot ask the phone which credentials it holds during a silent probe,
+    /// so by default it claims the first one in the allowList. A host that narrows its
+    /// request to the claimed credential and cannot read which credential signed (for
+    /// example fido2-assert, whose output has no credential id) then reports the wrong id
+    /// when the phone signs with another one. Once known, a probe that names this
+    /// credential claims it and any other probe for the relying party is answered with
+    /// CTAP2_ERR_NO_CREDENTIALS, which also covers hosts that probe one credential per
+    /// request. In memory only: it is learned from the first successful phone assertion
+    /// after the daemon starts, and replaced by every later one.
+    pub known_credentials: HashMap<String, Vec<u8>>,
 }
 
 impl Default for BridgeEngine {
@@ -146,6 +159,7 @@ impl BridgeEngine {
             probed_allow_list: None,
             probe_ttl: Duration::from_secs(30),
             drop_allow_list: false,
+            known_credentials: HashMap::new(),
         }
     }
 
@@ -224,9 +238,23 @@ impl BridgeEngine {
                                 created_at: Instant::now(),
                             });
                         }
-                        if let Some((cred_descriptor, _cred_id)) =
-                            extract_first_allow_list_credential(data)
-                        {
+                        // Once the phone has signed for this relying party, claim only
+                        // that credential. Hosts that probe one credential per request
+                        // (libfido2) must see a miss for the others, not the first one.
+                        let claimed = match self.known_credentials.get(&assertion_req.rp_id) {
+                            Some(id) if assertion_req.allow_list.contains(id) => {
+                                Some((credential_descriptor(id), id.clone()))
+                            }
+                            Some(_) => {
+                                tracing::info!(
+                                    "Silent probe for '{}' does not name the credential the phone last signed with: answering no credentials",
+                                    assertion_req.rp_id
+                                );
+                                return EngineCborAction::SendStatus(CTAP2_ERR_NO_CREDENTIALS);
+                            }
+                            None => extract_first_allow_list_credential(data),
+                        };
+                        if let Some((cred_descriptor, _cred_id)) = claimed {
                             let resp = build_silent_assertion_response(
                                 &assertion_req.rp_id,
                                 cred_descriptor,
@@ -327,6 +355,9 @@ impl BridgeEngine {
                 if req_type == CableRequestType::GetAssertion {
                     // Extract credential ID and cache response for rapid two-stage replay
                     let cred_id = extract_assertion_credential_id(&resp);
+                    if let Some(id) = &cred_id {
+                        self.known_credentials.insert(rp_id.to_string(), id.clone());
+                    }
                     let client_data_hash = std::mem::take(&mut self.pending_client_data_hash);
                     self.assertion_cache = Some(CachedAssertion::new(
                         rp_id.to_string(),
@@ -618,6 +649,92 @@ mod tests {
         } else {
             panic!("Expected SendResponse for silent probe, got {:?}", action);
         }
+    }
+
+    /// The credential id a silent probe response claims to hold.
+    fn claimed_credential(action: EngineCborAction) -> Vec<u8> {
+        match action {
+            EngineCborAction::SendResponse(resp) => {
+                extract_assertion_credential_id(&resp).expect("probe response names a credential")
+            }
+            other => panic!("Expected SendResponse, got {:?}", other),
+        }
+    }
+
+    /// Records a phone assertion for `rp_id` signed with `cred_id`, as the transport does.
+    fn record_phone_assertion(engine: &mut BridgeEngine, rp_id: &str, cred_id: &[u8]) {
+        let resp = build_silent_assertion_response(rp_id, credential_descriptor(cred_id));
+        engine.handle_transaction_outcome(
+            CableRequestType::GetAssertion,
+            rp_id,
+            TransactionResult::Success(resp),
+        );
+    }
+
+    #[test]
+    fn test_probe_claims_first_credential_until_phone_has_signed() {
+        let mut engine = BridgeEngine::new();
+        let (a, c) = (vec![1u8; 16], vec![2u8; 16]);
+        let probe =
+            make_test_get_assertion_cbor("login.microsoft.com", false, vec![a.clone(), c.clone()]);
+        assert_eq!(claimed_credential(engine.handle_cbor_request(&probe)), a);
+    }
+
+    #[test]
+    fn test_probe_claims_credential_the_phone_signed_with() {
+        let mut engine = BridgeEngine::new();
+        let (a, c) = (vec![1u8; 16], vec![2u8; 16]);
+        record_phone_assertion(&mut engine, "login.microsoft.com", &c);
+
+        let probe =
+            make_test_get_assertion_cbor("login.microsoft.com", false, vec![a.clone(), c.clone()]);
+        assert_eq!(claimed_credential(engine.handle_cbor_request(&probe)), c);
+    }
+
+    #[test]
+    fn test_probe_without_remembered_credential_answers_no_credentials() {
+        let mut engine = BridgeEngine::new();
+        let (a, b, c) = (vec![1u8; 16], vec![2u8; 16], vec![3u8; 16]);
+        record_phone_assertion(&mut engine, "login.microsoft.com", &c);
+
+        let probe =
+            make_test_get_assertion_cbor("login.microsoft.com", false, vec![a.clone(), b.clone()]);
+        assert_eq!(
+            engine.handle_cbor_request(&probe),
+            EngineCborAction::SendStatus(CTAP2_ERR_NO_CREDENTIALS)
+        );
+
+        // Another relying party never inherits it.
+        let probe = make_test_get_assertion_cbor("example.org", false, vec![a.clone(), c.clone()]);
+        assert_eq!(claimed_credential(engine.handle_cbor_request(&probe)), a);
+    }
+
+    #[test]
+    fn test_one_credential_per_probe_hits_only_the_phone_credential() {
+        // libfido2 hosts (fido2-assert) probe each allowed credential in its own request.
+        let mut engine = BridgeEngine::new();
+        let (a, c) = (vec![1u8; 16], vec![2u8; 16]);
+        record_phone_assertion(&mut engine, "login.microsoft.com", &c);
+
+        let probe_a = make_test_get_assertion_cbor("login.microsoft.com", false, vec![a.clone()]);
+        assert_eq!(
+            engine.handle_cbor_request(&probe_a),
+            EngineCborAction::SendStatus(CTAP2_ERR_NO_CREDENTIALS)
+        );
+        let probe_c = make_test_get_assertion_cbor("login.microsoft.com", false, vec![c.clone()]);
+        assert_eq!(claimed_credential(engine.handle_cbor_request(&probe_c)), c);
+    }
+
+    #[test]
+    fn test_newer_phone_assertion_replaces_remembered_credential() {
+        let mut engine = BridgeEngine::new();
+        let (a, c) = (vec![1u8; 16], vec![2u8; 16]);
+        record_phone_assertion(&mut engine, "login.microsoft.com", &c);
+        record_phone_assertion(&mut engine, "login.microsoft.com", &a);
+
+        let probe =
+            make_test_get_assertion_cbor("login.microsoft.com", false, vec![c.clone(), a.clone()]);
+        assert_eq!(claimed_credential(engine.handle_cbor_request(&probe)), a);
     }
 
     fn started_allow_list(action: EngineCborAction) -> Vec<Vec<u8>> {

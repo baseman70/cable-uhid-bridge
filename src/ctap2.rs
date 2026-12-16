@@ -100,6 +100,16 @@ pub fn extract_assertion_rp_id(raw_cbor: &[u8]) -> String {
     parse_assertion_request(raw_cbor).rp_id
 }
 
+/// Builds a PublicKeyCredentialDescriptor ({"id", "type": "public-key"}) for a credential ID.
+pub fn credential_descriptor(id: &[u8]) -> Value {
+    let mut cred_map = vec![
+        (Value::Text("id".into()), Value::Bytes(id.to_vec())),
+        (Value::Text("type".into()), Value::Text("public-key".into())),
+    ];
+    sort_cbor_map(&mut cred_map);
+    Value::Map(cred_map)
+}
+
 /// Extracts the first credential descriptor from a raw GetAssertion CBOR request.
 pub fn extract_first_allow_list_credential(raw_cbor: &[u8]) -> Option<(Value, Vec<u8>)> {
     if raw_cbor.len() <= 1 {
