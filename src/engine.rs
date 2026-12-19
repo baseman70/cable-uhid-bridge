@@ -141,9 +141,10 @@ pub struct BridgeEngine {
     ///
     /// Learned when an interactive assertion succeeds with a credential that was not in
     /// the host's own allowList: the credentials the host asked for were not the ones the
-    /// phone used. A silent probe does not claim these unless nothing else matches, so
-    /// hosts that probe one credential per request get a miss for them. Removed again when
-    /// the phone signs with the credential. Also in memory only.
+    /// phone used. A silent probe skips these and returns CTAP2_ERR_NO_CREDENTIALS when
+    /// every probed credential is in this list, so hosts that probe one credential per
+    /// request get a miss for them. Removed again when the phone signs with the credential.
+    /// Also in memory only.
     pub not_held_credentials: HashMap<String, Vec<Vec<u8>>>,
     /// The allowList the host sent with the pending interactive GetAssertion, before the
     /// bridge narrowed or expanded it. Used to tell what the host asked for.
