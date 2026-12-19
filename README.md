@@ -44,7 +44,7 @@ Install the prebuilt package from the [latest release](https://github.com/basema
 
 ```bash
 # Prebuilt package
-sudo pacman -U https://github.com/baseman70/cable-uhid-bridge/releases/download/v0.1.2/cable-uhid-bridge-bin-0.1.2-1-x86_64.pkg.tar.zst
+sudo pacman -U https://github.com/baseman70/cable-uhid-bridge/releases/download/v0.1.3/cable-uhid-bridge-bin-0.1.3-1-x86_64.pkg.tar.zst
 systemctl --user enable --now cable-uhid-bridge
 
 # Or build via makepkg

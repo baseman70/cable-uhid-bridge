@@ -1,6 +1,6 @@
 pkgbase = cable-uhid-bridge-bin
 	pkgdesc = Linux virtual USB FIDO2 token bridge for mobile passkeys via caBLE v2 (QR code) (precompiled binary)
-	pkgver = 0.1.2
+	pkgver = 0.1.3
 	pkgrel = 1
 	url = https://github.com/baseman70/cable-uhid-bridge
 	install = cable-uhid-bridge.install
@@ -12,7 +12,7 @@ pkgbase = cable-uhid-bridge-bin
 	provides = cable-uhid-bridge
 	conflicts = cable-uhid-bridge
 	options = !debug
-	source = https://github.com/baseman70/cable-uhid-bridge/releases/download/v0.1.2/cable-uhid-bridge-v0.1.2-x86_64-unknown-linux-gnu.tar.gz
-	sha256sums = 8aba4a2d24a113eea0b5369ce1e5ba026262abcab3327ae48d898fe44e969ccb
+	source = https://github.com/baseman70/cable-uhid-bridge/releases/download/v0.1.3/cable-uhid-bridge-v0.1.3-x86_64-unknown-linux-gnu.tar.gz
+	sha256sums = eea9b06e059f783da12d8f714340f661ac2334f8b472d7e17199d16975b53738
 
 pkgname = cable-uhid-bridge-bin
