@@ -100,50 +100,14 @@ pub fn extract_assertion_rp_id(raw_cbor: &[u8]) -> String {
     parse_assertion_request(raw_cbor).rp_id
 }
 
-/// Extracts the first credential descriptor from a raw GetAssertion CBOR request.
-pub fn extract_first_allow_list_credential(raw_cbor: &[u8]) -> Option<(Value, Vec<u8>)> {
-    if raw_cbor.len() <= 1 {
-        return None;
-    }
-    if let Ok(Value::Map(entries)) = ciborium::from_reader(&raw_cbor[1..]) {
-        for (k, v) in entries {
-            if let Value::Integer(int) = k {
-                // Key 3: allowList
-                if int == 3.into() {
-                    if let Value::Array(list) = v {
-                        for item in list {
-                            if let Value::Map(desc) = item {
-                                for (dk, dv) in &desc {
-                                    if let Value::Text(ref k_str) = dk {
-                                        if k_str == "id" {
-                                            if let Value::Bytes(ref id_bytes) = dv {
-                                                let mut cred_map = vec![
-                                                    (
-                                                        Value::Text("id".into()),
-                                                        Value::Bytes(id_bytes.clone()),
-                                                    ),
-                                                    (
-                                                        Value::Text("type".into()),
-                                                        Value::Text("public-key".into()),
-                                                    ),
-                                                ];
-                                                sort_cbor_map(&mut cred_map);
-                                                return Some((
-                                                    Value::Map(cred_map),
-                                                    id_bytes.clone(),
-                                                ));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
+/// Builds a PublicKeyCredentialDescriptor ({"id", "type": "public-key"}) for a credential ID.
+pub fn credential_descriptor(id: &[u8]) -> Value {
+    let mut cred_map = vec![
+        (Value::Text("id".into()), Value::Bytes(id.to_vec())),
+        (Value::Text("type".into()), Value::Text("public-key".into())),
+    ];
+    sort_cbor_map(&mut cred_map);
+    Value::Map(cred_map)
 }
 
 /// Rewrites the allowList (key 3) of a raw GetAssertion CBOR request so that it contains
@@ -1151,36 +1115,6 @@ mod tests {
             assert_eq!(key_nums, vec![1, 2, 5]);
         } else {
             panic!("Expected CBOR Map");
-        }
-    }
-
-    #[test]
-    fn test_extract_first_allow_list_credential() {
-        let cred_id = vec![0x11, 0x22, 0x33, 0x44];
-        let mut desc = Vec::new();
-        desc.push((Value::Text("id".into()), Value::Bytes(cred_id.clone())));
-        desc.push((Value::Text("type".into()), Value::Text("public-key".into())));
-
-        let mut map = Vec::new();
-        map.push((Value::Integer(1.into()), Value::Text("webauthn.io".into())));
-        map.push((
-            Value::Integer(3.into()),
-            Value::Array(vec![Value::Map(desc)]),
-        ));
-
-        let mut cbor = vec![CTAP_CMD_GET_ASSERTION];
-        ciborium::ser::into_writer(&Value::Map(map), &mut cbor).unwrap();
-
-        let extracted = extract_first_allow_list_credential(&cbor);
-        assert!(extracted.is_some());
-        let (desc_val, extracted_id) = extracted.unwrap();
-        assert_eq!(extracted_id, cred_id);
-        if let Value::Map(entries) = desc_val {
-            assert!(entries.iter().any(
-                |(k, v)| *k == Value::Text("id".into()) && *v == Value::Bytes(cred_id.clone())
-            ));
-        } else {
-            panic!("Expected Map in credential descriptor");
         }
     }
 
